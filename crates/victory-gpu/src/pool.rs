@@ -305,7 +305,7 @@ impl<B: Clone> Pool<B> {
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe(len, align, now, Ripe::ALL, true, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -316,6 +316,7 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        allow_growth: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -348,16 +349,22 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // Choose the oldest fitting block directly, without allocating
+            // and sorting an array of all blocks on the fallback path.
+            let oldest = self.blocks.iter().enumerate().filter_map(|(i, b)| {
+                let b = b.as_ref()?;
+                b.free.place(len, align).map(|_| (b.made, i))
+            }).min();
+            found = oldest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !allow_growth {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -371,7 +378,7 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-            if empty < ripe.ahead
+            if allow_growth && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -453,6 +460,11 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Exact reusable bytes under the same lock as range reservations.
+    fn free_bytes(&self) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.free.1).sum()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -478,10 +490,10 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// and crediting them as room let the queue fill the card past its budget
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
-    let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * texture_block())
-        .saturating_sub(HELD.load(Ordering::Relaxed))
-        .saturating_sub(pool.resting_bytes)
+    // HELD is updated outside the pool lock, after resource creation or
+    // during release. The free ranges already exclude reserved, failed
+    // and resting pieces, including during those transient intervals.
+    lock(&TEXTURES).free_bytes()
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -928,10 +940,7 @@ unsafe fn texture_in_with(
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
     let block_size = if pc { PC_BLOCK } else { texture_block() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
-        if !grow {
-            return None;
-        }
+    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, grow, || {
         if pc && crate::residency::upload_refused() {
             return None;
         }
@@ -1111,6 +1120,27 @@ mod tests {
     }
 
     #[test]
+    fn holes_only_does_not_back_off_or_prewarm_growth() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT, BLOCK);
+        let ripe = Ripe { started: 1, finished: 1, ahead: 2 };
+        let calls = std::cell::Cell::new(0);
+        let make = || { calls.set(calls.get() + 1); Some(1) };
+        assert!(pool.take_ripe(BLOCK / 2, 1, 10, ripe, false, make).is_none());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(pool.retry_growth_at, 0);
+        let (a, _, _) = pool.take_ripe(BLOCK / 2, 1, 10, ripe, true, make).unwrap();
+        assert_eq!(calls.get(), 2);
+        let (b, _, _) = pool.take_ripe(BLOCK / 2, 1, 10, ripe, false, make).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(pool.free_bytes(), BLOCK);
+        pool.give(a, 10);
+        assert_eq!(pool.free_bytes(), BLOCK);
+        pool.give(b, 10);
+        pool.reclaim(10 + REST, SPARE, true);
+        assert_eq!(pool.free_bytes(), 2 * BLOCK);
+    }
+
+    #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
         let mut pool: Pool<u32> = Pool::new(2, BLOCK);
         let calls = std::cell::Cell::new(0);
@@ -1189,7 +1219,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, true, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -1205,7 +1235,7 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), true, make).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
