@@ -293,7 +293,9 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_retention(most: usize, block_size: u64, retention: &'static AtomicUsize) -> Pool<B> {
-        Pool { retention: Some(retention), ..Self::new(most, block_size) }
+        let mut pool = Self::new(most, block_size);
+        pool.retention = Some(retention);
+        pool
     }
 
     fn size(&self) -> u64 {
