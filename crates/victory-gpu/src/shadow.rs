@@ -3700,7 +3700,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    trim_exact_pool(crate::residency::pressured());
+    trim_exact_pool(crate::residency::pressured() || crate::residency::critical_commit());
     trim_idle_snapshots();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -6532,6 +6532,12 @@ fn exact_pool_limit() -> u64 {
     })
 }
 
+/// Limit newly retained buffers independently of their allocation geometry.
+/// Existing live views always retain the bucket size they were created with.
+fn exact_retention_limit(configured: u64, pressured: bool, critical: bool) -> u64 {
+    if critical { 0 } else if pressured { configured.min(64 << 20) } else { configured }
+}
+
 /// An evicted buffer waiting for both frame lag and GPU submission retirement
 /// before re-entering the ready pool.
 struct Quarantined<B> {
@@ -6656,6 +6662,7 @@ impl Drop for PruneGuard<'_> {
 struct ExactPolicy {
     many: usize,
     pool_limit: u64,
+    retention_limit: u64,
     count_global: bool,
 }
 
@@ -6693,7 +6700,7 @@ impl ExactStore {
     /// Evicts idle, unreferenced entries from `map` (at most one thread at a
     /// time, throttled by `next_prune`), sampling the GPU retirement watermark
     /// after removal so submissions begun before eviction are covered, then
-    /// moving entries into quarantine up to `policy.pool_limit` and retiring
+    /// moving entries into quarantine up to `policy.retention_limit` and retiring
     /// any overflow outside all locks.
     fn maybe_prune(
         &self,
@@ -6749,12 +6756,12 @@ impl ExactStore {
         // included in `retired_sub`.
         let retired_sub = sample_retired();
         let mut to_retire: Vec<Arc<Shadow>> = Vec::new();
-        if policy.pool_limit > 0 {
+        if policy.retention_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             for shadow in dead {
                 let bucket = exact_bucket(shadow.len);
                 let dirty_len = shadow.len.next_multiple_of(256).min(bucket);
-                if pool.bytes.saturating_add(bucket) <= policy.pool_limit {
+                if pool.bytes.saturating_add(bucket) <= policy.retention_limit {
                     let recycled = RecycledBuffer {
                         buffer: shadow.buffer.clone(),
                         data: shadow.data as usize,
@@ -6766,7 +6773,7 @@ impl ExactStore {
                         retired_sub,
                         bucket,
                         recycled,
-                        policy.pool_limit,
+                        policy.retention_limit,
                     );
                 } else {
                     to_retire.push(shadow);
@@ -6868,16 +6875,16 @@ impl ExactStore {
         if let Some(unused) = lost_race {
             // Never seen by any GPU command: return directly to the ready pool
             // (already zeroed), or drop outside locks if the pool is full.
-            if policy.pool_limit > 0 {
+            if policy.retention_limit > 0 {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
+                if pool.bytes.saturating_add(alloc_size) <= policy.retention_limit {
                     let recycled = RecycledBuffer {
                         buffer: unused.buffer.clone(),
                         data: unused.data as usize,
                         dirty_len: 0,
                     };
                     drop(unused);
-                    let _ = pool.push_ready(alloc_size, recycled, policy.pool_limit);
+                    let _ = pool.push_ready(alloc_size, recycled, policy.retention_limit);
                 } else {
                     drop(pool);
                     drop(unused);
@@ -6946,6 +6953,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         ExactPolicy {
             many: EXACT_MANY,
             pool_limit: exact_pool_limit(),
+            retention_limit: exact_retention_limit(
+                exact_pool_limit(), crate::residency::pressured(), crate::residency::critical_commit(),
+            ),
             count_global: true,
         },
         || {
@@ -7198,6 +7208,17 @@ mod exact_tests {
     }
 
     #[test]
+    fn exact_retention_does_not_raise_configured_budget() {
+        use super::exact_retention_limit;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_retention_limit(256 * MIB, false, false), 256 * MIB);
+        assert_eq!(exact_retention_limit(256 * MIB, true, false), 64 * MIB);
+        assert_eq!(exact_retention_limit(16 * MIB, true, false), 16 * MIB);
+        assert_eq!(exact_retention_limit(256 * MIB, false, true), 0);
+        assert_eq!(exact_retention_limit(0, true, false), 0);
+    }
+
+    #[test]
     fn quarantine_waits_for_both_frames_and_gpu_submissions() {
         let mut pool: ExactPool<u32> = ExactPool::new();
         let b = EXACT_MIN_ALLOC;
@@ -7245,6 +7266,7 @@ mod exact_tests {
         let policy = ExactPolicy {
             many: 2,
             pool_limit: 4 * EXACT_MIN_ALLOC,
+            retention_limit: 4 * EXACT_MIN_ALLOC,
             count_global: false,
         };
 
@@ -7322,6 +7344,7 @@ mod exact_tests {
         let disabled = ExactPolicy {
             many: 64,
             pool_limit: 0,
+            retention_limit: 0,
             count_global: false,
         };
         let s = store.get_or_create(0x20_0000, 128, 1, disabled, || 0, || 0).unwrap();
@@ -7337,6 +7360,7 @@ mod exact_tests {
         let policy = ExactPolicy {
             many: 64,
             pool_limit: 16 * EXACT_MIN_ALLOC,
+            retention_limit: 16 * EXACT_MIN_ALLOC,
             count_global: false,
         };
 
