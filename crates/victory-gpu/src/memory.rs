@@ -178,6 +178,8 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Reused write-watch output, in ascending page order.
+    written_scratch: Vec<(usize, u64)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -253,6 +255,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            written_scratch: Vec::new(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -508,7 +511,10 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let answer = crate::watch::writes_into(
+            (first * PAGE) as usize, (end * PAGE) as usize, true, &mut self.written_scratch,
+        );
+        let mut writes = self.written_scratch.iter().peekable();
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -518,10 +524,13 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = answer.map(|_| {
+                while writes.peek().is_some_and(|w| w.0 < page as usize) {
+                    writes.next();
+                }
+                writes.peek().filter(|w| w.0 == page as usize).map_or(0, |w| w.1)
+            });
+            let now = answer.unwrap_or(1);
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
