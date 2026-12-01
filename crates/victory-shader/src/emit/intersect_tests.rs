@@ -446,10 +446,27 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
         )),
         None,
     ]);
-    let batches = cases
+    let mut batches: Vec<Vec<Case>> = cases
         .chunks(THREADS as usize)
         .map(<[Case]>::to_vec)
         .collect();
+    // Exercise divergent waves deliberately, rather than depending on the
+    // boundaries of the preceding batches: both box encodings, triangles,
+    // unsupported node kinds and inactive lanes alternate in one dispatch.
+    let mixed = (0..THREADS as usize).map(|lane| {
+        let box_ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 1000.0);
+        match lane % 8 {
+            0 => Some((box_nodes[0].0, 5, box_ray)),
+            1 => Some((box_nodes[1].0, 4, box_ray)),
+            2 => Some((triangle_nodes[0].0, 0, ray)),
+            3 => None,
+            4 => Some((box_nodes[1].0, 4, box_ray)),
+            5 => Some((box_nodes[0].0, 5, box_ray)),
+            6 => Some((triangle_nodes[0].0, 6, ray)),
+            _ => Some((triangle_nodes[0].0, 7, ray)),
+        }
+    }).collect();
+    batches.push(mixed);
     (s, batches)
 }
 
