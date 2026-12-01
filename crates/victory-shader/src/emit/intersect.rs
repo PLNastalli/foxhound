@@ -283,16 +283,20 @@ impl<'a> Lower<'a> {
             NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
         };
         let mut out = Vec::with_capacity(count as usize);
+        let c = self.cur;
+        let start_byte = match base {
+            Some(b) => self.s.m.bin(c, Bin::Add, start_byte, b),
+            None => start_byte,
+        };
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
             let node_byte = offset + 4 * start;
-            let mut byte = start_byte;
-            let c = self.cur;
-            if let Some(b) = base {
-                byte = self.s.m.bin(c, Bin::Add, byte, b);
-            }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            let byte = if node_byte == 0 {
+                start_byte
+            } else {
+                let k = self.s.m.i32(node_byte);
+                self.s.m.bin(c, Bin::Add, start_byte, k)
+            };
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -335,6 +339,11 @@ impl<'a> Lower<'a> {
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
+        // Both box formats read the same first 64 bytes. Share the
+        // twelve coordinate dwords before branching on their encoding.
+        // In a mixed-kind wave, the first-half loads need not be issued
+        // separately on both divergent paths.
+        let first_words = self.bvh_node_words(at, None, 16, 12);
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -345,21 +354,19 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
         let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+        let second_words = self.bvh_node_words(second, None, 0, 12);
+        let floats: Vec<V> = first_words.iter().chain(&second_words).map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
         self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
-            let mut h = words[n / 2];
+            let mut h = first_words[n / 2];
             if n % 2 == 1 {
                 h = self.s.m.bin(half_block, Bin::LShr, h, k16);
             }
@@ -589,6 +596,12 @@ impl<'a> Lower<'a> {
         let back = self.s.m.bin(c, Bin::And, back, back_ahead);
         let ahead = self.s.m.bin(c, Bin::Or, front, back);
         let hit = self.s.m.bin(c, Bin::And, inside, ahead);
+        // Match the box path: a missing title page cannot describe a
+        // valid intersection, even if its fallback buffer returns data.
+        let hit = match at {
+            NodeAt::Memory { mapped, .. } => self.s.m.bin(c, Bin::And, hit, mapped),
+            NodeAt::Buffer { .. } => hit,
+        };
         let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
         let out = [t, det, v, w];
         std::array::from_fn(|n| {
