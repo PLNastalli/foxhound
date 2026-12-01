@@ -164,7 +164,20 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                // Kinds 6 and 7 do not read node data. Do not request
+                // their pages from the host's fault queue (or request pages
+                // for inactive lanes). The directory lookup still supplies
+                // the handle used by the real box/triangle paths.
+                let c = self.cur;
+                let k7 = self.s.m.i32(7);
+                let k6 = self.s.m.i32(6);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let reads_node = self.s.m.cmp(c, pred::IULT, kind, k6);
+                let memory_guard = match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, reads_node),
+                    None => reads_node,
+                };
+                let (handle, byte, mapped) = self.bvh_memory(low, high, Some(memory_guard));
                 NodeAt::Memory {
                     handle,
                     byte,
