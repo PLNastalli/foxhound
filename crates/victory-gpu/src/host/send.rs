@@ -120,8 +120,15 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+fn idle_budget(card: bool, pressure: bool, critical: bool) -> u64 {
+    if critical { 0 }
+    else if pressure { if card { 32 << 20 } else { 128 << 20 } }
+    else if card { 256 << 20 }
+    else { 768 << 20 }
+}
+
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    idle_budget(on_card(), crate::residency::pressured(), crate::residency::critical_commit())
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -173,13 +180,60 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
+/// Keep the existing preference for smaller buffers, but release driver
+/// resources outside the mutex. Only completed submissions enter SPARE.
+fn trim<T>(spare: &mut Vec<T>, budget: u64, size: impl Fn(&T) -> u64) -> Vec<T> {
+    spare.sort_unstable_by_key(|m| size(m));
+    let mut total = 0u64;
+    let mut keep = 0;
+    for m in spare.iter() {
+        let bytes = size(m);
+        if bytes > budget - total {
+            break;
+        }
+        total += bytes;
+        keep += 1;
+    }
+    if keep == spare.len() { Vec::new() } else { spare.split_off(keep) }
+}
+
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let limit = kept();
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        trim(&mut spare, limit, |m| m.size)
+    };
+    drop(gone);
+}
+
+/// Reclaim already idle sends even when no more submissions return buffers.
+pub(super) fn trim_idle() {
+    let limit = kept();
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        trim(&mut spare, limit, |m| m.size)
+    };
+    drop(gone);
+}
+
+#[cfg(test)]
+mod idle_budget_tests {
+    use super::{idle_budget, trim};
+
+    #[test]
+    fn send_cache_preserves_small_buffers_and_respects_pressure() {
+        let mut sizes = vec![256, 32, 128, 64, 16];
+        let gone = trim(&mut sizes, 112, |m| *m);
+        assert_eq!(sizes, [16, 32, 64]);
+        assert_eq!(gone, [128, 256]);
+        assert_eq!(trim(&mut sizes, 0, |m| *m), [16, 32, 64]);
+        assert!(sizes.is_empty());
+        assert_eq!(idle_budget(false, false, false), 768 << 20);
+        assert_eq!(idle_budget(false, true, false), 128 << 20);
+        assert_eq!(idle_budget(true, true, false), 32 << 20);
+        assert_eq!(idle_budget(true, false, true), 0);
     }
 }
 

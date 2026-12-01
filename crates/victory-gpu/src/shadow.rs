@@ -643,7 +643,10 @@ impl SentRuns {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                all.extend(ranges);
+                *all = joined(std::mem::take(all));
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -889,17 +892,21 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // (The sort that finds what is in order already: they come as a few
-    // stretches of tens of thousands in order, put behind one another.)
-    ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact the owned vector in place: a refresh can contain tens of
+    // thousands of ranges. Equal tuples have no observable ordering.
+    ranges.sort_unstable();
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    out
+    ranges.truncate(kept);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -1232,6 +1239,20 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn joining_reuses_storage_and_preserves_exact_union() {
+        let mut ranges = Vec::with_capacity(4096);
+        for i in (0..1024).rev() {
+            ranges.push((i * 4, i * 4 + 4));
+            ranges.push((i * 4, i * 4 + 2));
+        }
+        ranges.extend([(5000, 5004), (5006, 5010), (5002, 5004)]);
+        let allocation = ranges.as_ptr();
+        let out = joined(ranges);
+        assert_eq!(out, [(0, 4096), (5000, 5004), (5006, 5010)]);
+        assert_eq!(out.as_ptr(), allocation);
     }
 }
 
@@ -1682,26 +1703,88 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
-fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+/// Normal idle snapshot capacity. Under pressure, retain a small warm
+/// cache; critical commit headroom takes precedence over reuse.
+const SNAPSHOT_NORMAL: usize = 512 << 20;
+const SNAPSHOT_PRESSURED: usize = 64 << 20;
+
+fn snapshot_budget(pressure: bool, critical: bool) -> usize {
+    if critical { 0 } else if pressure { SNAPSHOT_PRESSURED } else { SNAPSHOT_NORMAL }
+}
+
+/// Only returned (idle) snapshots are eligible. Keep the largest buffers
+/// that fit the budget, skipping oversized entries rather than retaining a
+/// single buffer above the limit. Dropping buffers is the caller's job,
+/// outside the pool lock.
+fn trim_snapshots(pool: &mut Vec<Vec<u8>>, count: usize, budget: usize) -> Vec<Vec<u8>> {
+    if budget == 0 || count == 0 {
+        return std::mem::take(pool);
+    }
+    pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+    for i in 0..pool.len() {
+        let capacity = pool[i].capacity();
+        if kept == count {
             break;
         }
-        kept += 1;
+        if capacity <= budget - total {
+            total += capacity;
+            pool.swap(kept, i);
+            kept += 1;
+        }
     }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
+    if kept == pool.len() { Vec::new() } else { pool.split_off(kept) }
+}
+
+fn current_snapshot_budget() -> usize {
+    snapshot_budget(crate::residency::pressured(), crate::residency::critical_commit())
+}
+
+/// Returns a snapshot buffer to the pool, subject to current host pressure.
+fn give_back(v: Vec<u8>) {
+    let budget = current_snapshot_budget();
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(v);
+    let gone = trim_snapshots(&mut pool, snapshots_kept(), budget);
     drop(pool);
     drop(gone);
+}
+
+/// Also trim during the periodic sweep, even if no snapshot is returned.
+fn trim_idle_snapshots() {
+    let budget = current_snapshot_budget();
+    if budget == SNAPSHOT_NORMAL {
+        return;
+    }
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        trim_snapshots(&mut pool, snapshots_kept(), budget)
+    };
+    drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_budget_tests {
+    use super::*;
+
+    #[test]
+    fn idle_cache_skips_oversized_buffers_and_obeys_count_and_bytes() {
+        let mut pool = Vec::from([128, 48, 16, 8].map(Vec::<u8>::with_capacity));
+        let gone = trim_snapshots(&mut pool, 3, 64);
+        assert_eq!(pool.iter().map(Vec::capacity).sum::<usize>(), 64);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(gone.len(), 2);
+
+        let gone = trim_snapshots(&mut pool, 1, 64);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].capacity(), 48);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(trim_snapshots(&mut pool, 3, 0).len(), 1);
+        assert!(pool.is_empty());
+        assert_eq!(snapshot_budget(false, false), SNAPSHOT_NORMAL);
+        assert_eq!(snapshot_budget(true, false), SNAPSHOT_PRESSURED);
+        assert_eq!(snapshot_budget(false, true), 0);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3617,7 +3700,8 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    trim_exact_pool(crate::residency::pressured());
+    trim_exact_pool(crate::residency::pressured() || crate::residency::critical_commit());
+    trim_idle_snapshots();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -6448,6 +6532,12 @@ fn exact_pool_limit() -> u64 {
     })
 }
 
+/// Limit newly retained buffers independently of their allocation geometry.
+/// Existing live views always retain the bucket size they were created with.
+fn exact_retention_limit(configured: u64, pressured: bool, critical: bool) -> u64 {
+    if critical { 0 } else if pressured { configured.min(64 << 20) } else { configured }
+}
+
 /// An evicted buffer waiting for both frame lag and GPU submission retirement
 /// before re-entering the ready pool.
 struct Quarantined<B> {
@@ -6572,6 +6662,7 @@ impl Drop for PruneGuard<'_> {
 struct ExactPolicy {
     many: usize,
     pool_limit: u64,
+    retention_limit: u64,
     count_global: bool,
 }
 
@@ -6609,7 +6700,7 @@ impl ExactStore {
     /// Evicts idle, unreferenced entries from `map` (at most one thread at a
     /// time, throttled by `next_prune`), sampling the GPU retirement watermark
     /// after removal so submissions begun before eviction are covered, then
-    /// moving entries into quarantine up to `policy.pool_limit` and retiring
+    /// moving entries into quarantine up to `policy.retention_limit` and retiring
     /// any overflow outside all locks.
     fn maybe_prune(
         &self,
@@ -6665,12 +6756,12 @@ impl ExactStore {
         // included in `retired_sub`.
         let retired_sub = sample_retired();
         let mut to_retire: Vec<Arc<Shadow>> = Vec::new();
-        if policy.pool_limit > 0 {
+        if policy.retention_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             for shadow in dead {
                 let bucket = exact_bucket(shadow.len);
                 let dirty_len = shadow.len.next_multiple_of(256).min(bucket);
-                if pool.bytes.saturating_add(bucket) <= policy.pool_limit {
+                if pool.bytes.saturating_add(bucket) <= policy.retention_limit {
                     let recycled = RecycledBuffer {
                         buffer: shadow.buffer.clone(),
                         data: shadow.data as usize,
@@ -6682,7 +6773,7 @@ impl ExactStore {
                         retired_sub,
                         bucket,
                         recycled,
-                        policy.pool_limit,
+                        policy.retention_limit,
                     );
                 } else {
                     to_retire.push(shadow);
@@ -6784,16 +6875,16 @@ impl ExactStore {
         if let Some(unused) = lost_race {
             // Never seen by any GPU command: return directly to the ready pool
             // (already zeroed), or drop outside locks if the pool is full.
-            if policy.pool_limit > 0 {
+            if policy.retention_limit > 0 {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
+                if pool.bytes.saturating_add(alloc_size) <= policy.retention_limit {
                     let recycled = RecycledBuffer {
                         buffer: unused.buffer.clone(),
                         data: unused.data as usize,
                         dirty_len: 0,
                     };
                     drop(unused);
-                    let _ = pool.push_ready(alloc_size, recycled, policy.pool_limit);
+                    let _ = pool.push_ready(alloc_size, recycled, policy.retention_limit);
                 } else {
                     drop(pool);
                     drop(unused);
@@ -6862,6 +6953,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         ExactPolicy {
             many: EXACT_MANY,
             pool_limit: exact_pool_limit(),
+            retention_limit: exact_retention_limit(
+                exact_pool_limit(), crate::residency::pressured(), crate::residency::critical_commit(),
+            ),
             count_global: true,
         },
         || {
@@ -7114,6 +7208,17 @@ mod exact_tests {
     }
 
     #[test]
+    fn exact_retention_does_not_raise_configured_budget() {
+        use super::exact_retention_limit;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_retention_limit(256 * MIB, false, false), 256 * MIB);
+        assert_eq!(exact_retention_limit(256 * MIB, true, false), 64 * MIB);
+        assert_eq!(exact_retention_limit(16 * MIB, true, false), 16 * MIB);
+        assert_eq!(exact_retention_limit(256 * MIB, false, true), 0);
+        assert_eq!(exact_retention_limit(0, true, false), 0);
+    }
+
+    #[test]
     fn quarantine_waits_for_both_frames_and_gpu_submissions() {
         let mut pool: ExactPool<u32> = ExactPool::new();
         let b = EXACT_MIN_ALLOC;
@@ -7161,6 +7266,7 @@ mod exact_tests {
         let policy = ExactPolicy {
             many: 2,
             pool_limit: 4 * EXACT_MIN_ALLOC,
+            retention_limit: 4 * EXACT_MIN_ALLOC,
             count_global: false,
         };
 
@@ -7238,6 +7344,7 @@ mod exact_tests {
         let disabled = ExactPolicy {
             many: 64,
             pool_limit: 0,
+            retention_limit: 0,
             count_global: false,
         };
         let s = store.get_or_create(0x20_0000, 128, 1, disabled, || 0, || 0).unwrap();
@@ -7253,6 +7360,7 @@ mod exact_tests {
         let policy = ExactPolicy {
             many: 64,
             pool_limit: 16 * EXACT_MIN_ALLOC,
+            retention_limit: 16 * EXACT_MIN_ALLOC,
             count_global: false,
         };
 

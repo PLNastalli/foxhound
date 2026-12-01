@@ -458,9 +458,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
-    }
+    trim_spare_chunks();
+    trim_list_upload_pool();
+    send::trim_idle();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -2290,6 +2290,27 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+const SPARE_PRESSURED: u64 = 32 << 20;
+
+fn scratch_idle_budget(keep: bool, pressured: bool, critical: bool) -> u64 {
+    if critical {
+        0
+    } else if pressured {
+        SPARE_PRESSURED
+    } else if keep {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
+fn scratch_idle_limit() -> u64 {
+    scratch_idle_budget(
+        keep_freed() && !crate::residency::limited_host_ram(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    )
+}
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2326,12 +2347,25 @@ impl<T> Spare<T> {
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+        if size > most.saturating_sub(self.bytes) || self.bytes > most {
             return Some(thing);
         }
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+
+    /// Release the oldest idle chunks first, preserving reuse order.
+    fn trim(&mut self, limit: u64) -> Vec<(T, u64)> {
+        let mut remove = 0;
+        for (_, size) in &self.kept {
+            if self.bytes <= limit {
+                break;
+            }
+            self.bytes -= *size;
+            remove += 1;
+        }
+        self.kept.drain(..remove).collect()
     }
 }
 
@@ -2383,16 +2417,12 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let limit = scratch_idle_limit();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2414,15 +2444,15 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Enforce the current idle limit, including changes in memory pressure.
 fn trim_spare_chunks() {
+    let limit = scratch_idle_limit();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.bytes <= limit {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.trim(limit)
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -2864,15 +2894,43 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
     Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
 }
 
+fn list_upload_limit() -> u64 {
+    if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        LIST_UPLOAD_POOL_PRESSURED
+    } else {
+        LIST_UPLOAD_POOL_LIMIT
+    }
+}
+
+/// Enforce a reduced limit on already idle uploads, not just on new returns.
+/// These buffers passed the sole-reference check when entering the pool.
+fn trim_list_upload_pool() {
+    let limit = list_upload_limit();
+    if limit == LIST_UPLOAD_POOL_LIMIT {
+        return;
+    }
+    let mut dropped = Vec::new();
+    {
+        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.1 > limit {
+            let Some(index) = pool.0.iter().enumerate().max_by_key(|(_, u)| u.size).map(|(i, _)| i) else {
+                break;
+            };
+            let upload = pool.0.swap_remove(index);
+            pool.1 -= upload.size;
+            dropped.push(upload);
+        }
+    }
+    drop(dropped);
+}
+
 fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
         return;
     }
-    let limit = if crate::residency::pressured() {
-        LIST_UPLOAD_POOL_PRESSURED
-    } else {
-        LIST_UPLOAD_POOL_LIMIT
-    };
+    let limit = list_upload_limit();
     let mut dropped = Vec::new();
     {
         let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -12438,6 +12496,21 @@ mod trail {
 #[cfg(test)]
 mod spare {
     use super::Spare;
+
+    #[test]
+    fn trim_idle_scratch_preserves_newest_and_accounting() {
+        let mut spare = Spare::new();
+        assert_eq!(spare.give(1, 4, 16), None);
+        assert_eq!(spare.give(2, 2, 16), None);
+        assert_eq!(spare.give(3, 4, 16), None);
+        assert_eq!(spare.trim(6), [(1, 4)]);
+        assert_eq!(spare.bytes, 6);
+        assert_eq!(spare.take(4), Some(3));
+        assert_eq!(spare.trim(0), [(2, 2)]);
+        assert_eq!(spare.bytes, 0);
+        assert_eq!(super::scratch_idle_budget(true, true, false), 32 << 20);
+        assert_eq!(super::scratch_idle_budget(true, false, true), 0);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.

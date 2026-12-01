@@ -109,6 +109,10 @@ impl Upload {
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
         let at = arena.at + first * BLOCK;
+        // The reservation is exclusive and arenas stay mapped for the
+        // process lifetime. Other threads may allocate their own blocks
+        // while we zero this one, instead of waiting for the memory fill.
+        drop(arenas);
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
         Some(Upload(Kind::Low(at, len)))
