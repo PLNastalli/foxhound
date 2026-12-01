@@ -462,6 +462,7 @@ fn sweep() {
         trim_spare_chunks();
     }
     trim_list_upload_pool();
+    send::trim_idle();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
