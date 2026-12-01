@@ -1769,7 +1769,7 @@ mod snapshot_budget_tests {
 
     #[test]
     fn idle_cache_skips_oversized_buffers_and_obeys_count_and_bytes() {
-        let mut pool = [128, 48, 16, 8].map(Vec::<u8>::with_capacity).to_vec();
+        let mut pool = Vec::from([128, 48, 16, 8].map(Vec::<u8>::with_capacity));
         let gone = trim_snapshots(&mut pool, 3, 64);
         assert_eq!(pool.iter().map(Vec::capacity).sum::<usize>(), 64);
         assert_eq!(pool.len(), 2);
