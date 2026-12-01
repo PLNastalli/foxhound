@@ -180,6 +180,8 @@ struct Memory {
     refused: std::collections::HashSet<u64>,
     /// Reused write-watch output, in ascending page order.
     written_scratch: Vec<(usize, u64)>,
+    /// Reused scratch for the GPU fault table, sorted before processing.
+    fault_scratch: Vec<u64>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -256,6 +258,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             written_scratch: Vec::new(),
+            fault_scratch: Vec::new(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -666,7 +669,8 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
-        let mut pages = Vec::new();
+        let mut pages = std::mem::take(&mut self.fault_scratch);
+        pages.clear();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
@@ -680,9 +684,14 @@ impl Memory {
             }
         }
         if pages.is_empty() {
+            self.fault_scratch = pages;
             return;
         }
+        // Keep the raw notification count for diagnostics, but service
+        // each page at most once in this pass.
+        let notifications = pages.len();
         pages.sort_unstable();
+        pages.dedup();
         let mut made = 0;
         for &page in &pages {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
@@ -691,7 +700,7 @@ impl Memory {
                 self.bring(page, page + 1);
             }
         }
-        self.stats.faults += pages.len() as u64;
+        self.stats.faults += notifications as u64;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -703,13 +712,16 @@ impl Memory {
                 .collect();
             tracing::warn!(
                 frame = self.frame,
-                pages = pages.len(),
+                pages = notifications,
+                unique_pages = pages.len(),
                 made,
                 held = self.pages.len(),
                 ?some,
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
             );
         }
+        pages.clear();
+        self.fault_scratch = pages;
     }
 
     /// The structures named in a list's upload memory around `address`
