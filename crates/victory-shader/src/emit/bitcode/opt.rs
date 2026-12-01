@@ -525,6 +525,23 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                // Strength reduction on unsigned integer arithmetic only.
+                // The shift is strictly below the operand width, and the
+                // modulo mask is exact for a nonzero power-of-two divisor.
+                if let Some(divisor) = kb.filter(|&v| v > 1 && v.is_power_of_two()) {
+                    let reduced = match op {
+                        Bin::UDiv => Some((Bin::LShr, u64::from(divisor.trailing_zeros()))),
+                        Bin::URem => Some((Bin::And, divisor - 1)),
+                        Bin::Mul => Some((Bin::Shl, u64::from(divisor.trailing_zeros()))),
+                        _ => None,
+                    };
+                    if let Some((op, rhs)) = reduced {
+                        let rhs = self.k(ty, bits, rhs);
+                        self.insts[i as usize].op = Op::Bin(op, a, rhs);
+                        *changed = true;
+                        return None;
+                    }
+                }
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -871,9 +888,13 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            // Keep the original allocation while compacting instruction
+            // ids. Large shaders otherwise allocate another full body for
+            // every block on each of the four optimisation rounds.
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0;
+            for pos in 0..body.len() {
+                let i = body[pos];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -923,9 +944,11 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
@@ -1396,6 +1419,37 @@ mod tests {
         let minus4 = m.i32(-4i32 as u32);
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
+        m.write();
+    }
+
+    #[test]
+    fn unsigned_power_of_two_arithmetic_is_reduced_exactly() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let eight = m.i32(8);
+        let three = m.i32(3);
+        let seven = m.i32(7);
+        let zero = m.i32(0);
+        let q = m.bin(b, Bin::UDiv, x, eight);
+        let r = m.bin(b, Bin::URem, x, eight);
+        let p = m.bin(b, Bin::Mul, x, eight);
+        let non_power = m.bin(b, Bin::UDiv, x, three);
+        let undefined = m.bin(b, Bin::URem, x, zero);
+        m.call(b, writes, vec![q, r]);
+        m.call(b, writes, vec![p, non_power]);
+        m.call(b, writes, vec![undefined, x]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | DEAD);
+        for (v, expected, rhs) in [
+            (q, Bin::LShr, three), (r, Bin::And, seven),
+            (p, Bin::Shl, three), (non_power, Bin::UDiv, three),
+            (undefined, Bin::URem, zero),
+        ] {
+            let V::Inst(i) = v else { panic!("instruction") };
+            assert!(matches!(m.insts[i as usize].op, Op::Bin(op, a, b)
+                if op as u8 == expected as u8 && a == x && b == rhs));
+        }
         m.write();
     }
 
