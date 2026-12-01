@@ -461,6 +461,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    trim_list_upload_pool();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -2864,15 +2865,43 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
     Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
 }
 
+fn list_upload_limit() -> u64 {
+    if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        LIST_UPLOAD_POOL_PRESSURED
+    } else {
+        LIST_UPLOAD_POOL_LIMIT
+    }
+}
+
+/// Enforce a reduced limit on already idle uploads, not just on new returns.
+/// These buffers passed the sole-reference check when entering the pool.
+fn trim_list_upload_pool() {
+    let limit = list_upload_limit();
+    if limit == LIST_UPLOAD_POOL_LIMIT {
+        return;
+    }
+    let mut dropped = Vec::new();
+    {
+        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.1 > limit {
+            let Some(index) = pool.0.iter().enumerate().max_by_key(|(_, u)| u.size).map(|(i, _)| i) else {
+                break;
+            };
+            let upload = pool.0.swap_remove(index);
+            pool.1 -= upload.size;
+            dropped.push(upload);
+        }
+    }
+    drop(dropped);
+}
+
 fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
         return;
     }
-    let limit = if crate::residency::pressured() {
-        LIST_UPLOAD_POOL_PRESSURED
-    } else {
-        LIST_UPLOAD_POOL_LIMIT
-    };
+    let limit = list_upload_limit();
     let mut dropped = Vec::new();
     {
         let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
