@@ -818,35 +818,42 @@ impl Spans {
     }
 
     /// The slots whose texture's memory overlaps `[start, end)`.
-    fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
-        self.overlapping(start, end)
-            .iter()
-            .filter_map(|at| self.by_start.get(at))
+    fn slots_in_iter(&self, start: u64, end: u64) -> impl Iterator<Item = u32> + '_ {
+        let before = self.by_start.range(..start).next_back()
+            .filter(|(_, span)| end > start && span.0 > start)
+            .map(|(_, span)| span);
+        before.into_iter()
+            .chain(self.by_start.range(start..end.max(start)).map(|(_, span)| span))
             .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+            .filter(move |&slot| self.reaches(slot, start))
+    }
+
+    #[cfg(test)]
+    fn slots_in(&self, start: u64, end: u64) -> Vec<u32> {
+        self.slots_in_iter(start, end).collect()
     }
 
     /// The slots of the textures that hold bytes of `[start, end)`, for a
-    /// write there: as [`Spans::slots_in`], but when a texture starts at
+    /// write there: as [`Spans::slots_in_iter`], but when a texture starts at
     /// `start` itself the one before it is left out (it ends where that
     /// one starts, and a request that fills a texture begins at its first
     /// byte: `slots_in` would name its neighbour with every such write).
-    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
-        if end <= start {
-            return Vec::new();
-        }
-        let before = if self.by_start.contains_key(&start) {
+    fn slots_holding_iter(&self, start: u64, end: u64) -> impl Iterator<Item = u32> + '_ {
+        let before = if end <= start || self.by_start.contains_key(&start) {
             None
         } else {
             self.by_start.range(..start).next_back().filter(|(_, span)| span.0 > start).map(|(_, span)| span)
         };
         before
             .into_iter()
-            .chain(self.by_start.range(start..end).map(|(_, span)| span))
+            .chain(self.by_start.range(start..end.max(start)).map(|(_, span)| span))
             .flat_map(|span| span.1.iter().copied())
-            .filter(|&slot| self.reaches(slot, start))
-            .collect()
+            .filter(move |&slot| self.reaches(slot, start))
+    }
+
+    #[cfg(test)]
+    fn slots_holding(&self, start: u64, end: u64) -> Vec<u32> {
+        self.slots_holding_iter(start, end).collect()
     }
 }
 
@@ -2835,7 +2842,7 @@ impl HostHeap {
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            ranges.iter().flat_map(|&(start, end)| placed.slots_in_iter(start, end)).collect()
         };
         slots.sort_unstable();
         slots.dedup();
@@ -2923,7 +2930,7 @@ impl HostHeap {
         join(&mut ranges);
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            ranges.iter().flat_map(|&(start, end)| placed.slots_holding_iter(start, end)).collect()
         };
         if slots.is_empty() {
             return 0;
@@ -2949,7 +2956,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_holding(start, end)).collect()
+            ranges.iter().flat_map(|&(start, end)| placed.slots_holding_iter(start, end)).collect()
         };
         slots.sort_unstable();
         slots.dedup();
@@ -6484,6 +6491,16 @@ mod tests {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    #[test]
+    fn empty_or_reversed_ranges_visit_no_texture_slots() {
+        let mut spans = Spans::default();
+        spans.note(7, 0x10000, 0x20000, true);
+        for (start, end) in [(0x10000, 0x10000), (0x18000, 0x18000), (0x18000, 0x17000)] {
+            assert!(spans.slots_in_iter(start, end).next().is_none());
+            assert!(spans.slots_holding_iter(start, end).next().is_none());
+        }
     }
 
     #[test]
